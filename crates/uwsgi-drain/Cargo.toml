@@ -1,0 +1,17 @@
+[package]
+name = "uwsgi-drain"
+description = "Closed-loop traffic-aware drain engine for uWSGI stats snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uwsgi-stats = { workspace = true }
+
+[lints]
+workspace = true

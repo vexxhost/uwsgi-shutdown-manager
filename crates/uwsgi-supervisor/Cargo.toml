@@ -1,0 +1,20 @@
+[package]
+name = "uwsgi-supervisor"
+description = "Unix PID-1 process supervisor that drains uWSGI traffic before forwarding SIGTERM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+nix = { workspace = true }
+signal-hook = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uwsgi-drain = { workspace = true }
+uwsgi-stats = { workspace = true }
+
+[lints]
+workspace = true
