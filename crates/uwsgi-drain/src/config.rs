@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-/// Default quiet period before concluding all upstream proxies have stopped routing traffic.
+/// Default quiet period before concluding upstream proxies have stopped routing traffic.
 pub const DEFAULT_QUIET_PERIOD: Duration = Duration::from_secs(3);
 
 /// Default hard cap on total drain duration.
@@ -15,12 +15,14 @@ pub const DEFAULT_MAX_DRAIN: Duration = Duration::from_secs(20);
 /// Default polling interval against the uWSGI stats server.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Configuration validation errors for [`DrainConfig`].
+/// Validation errors for [`DrainConfig`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("poll interval must be greater than zero")]
     ZeroPollInterval,
-    #[error("max drain ({max_drain:?}) must be greater than or equal to quiet period ({quiet_period:?})")]
+    #[error(
+        "max drain ({max_drain:?}) must be greater than or equal to quiet period ({quiet_period:?})"
+    )]
     MaxDrainShorterThanQuiet {
         max_drain: Duration,
         quiet_period: Duration,
@@ -30,15 +32,13 @@ pub enum ConfigError {
 /// Configuration for the closed-loop uWSGI drain engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainConfig {
-    /// Continuous duration of zero new requests, zero busy workers, and zero queued
-    /// connections required before drain completes.
+    /// Continuous idle window required before drain completes.
     pub quiet_period: Duration,
-    /// Hard upper bound on total drain time before yielding control to graceful shutdown.
+    /// Hard upper bound on total drain time before proceeding with shutdown.
     pub max_drain: Duration,
     /// Interval between consecutive uWSGI stats polls.
     pub poll_interval: Duration,
-    /// Optional path to create on drain start (e.g. `/tmp/healthcheck_disable` for
-    /// `oslo.middleware.healthcheck`'s `disable_by_file` backend).
+    /// Optional path to create on drain start (e.g. `/tmp/healthcheck_disable`).
     pub readiness_disable_file: Option<PathBuf>,
 }
 
@@ -55,6 +55,10 @@ impl Default for DrainConfig {
 
 impl DrainConfig {
     /// Validate invariants between `poll_interval`, `quiet_period`, and `max_drain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if `poll_interval` is zero or `max_drain < quiet_period`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.poll_interval.is_zero() {
             return Err(ConfigError::ZeroPollInterval);

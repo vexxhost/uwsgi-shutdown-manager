@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/uwsgi-stats",
+    ".",
+    "crates/uwsgi-stats-protocol",
+    "crates/uwsgi-stats-client",
     "crates/uwsgi-drain",
     "crates/uwsgi-supervisor",
-    "crates/uwsgi-shutdown-manager",
 ]
 
 [workspace.package]
@@ -19,13 +20,16 @@ authors = ["VEXXHOST, Inc. <support@vexxhost.com>"]
 clap = { version = "4.5", features = ["derive", "env"] }
 humantime = "2.1"
 nix = { version = "0.29", default-features = false, features = ["process", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-signal-hook = "0.3"
 thiserror = "2.0"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
-uwsgi-stats = { path = "crates/uwsgi-stats" }
+url = "2.5"
+uwsgi-stats-protocol = { path = "crates/uwsgi-stats-protocol" }
+uwsgi-stats-client = { path = "crates/uwsgi-stats-client" }
 uwsgi-drain = { path = "crates/uwsgi-drain" }
 uwsgi-supervisor = { path = "crates/uwsgi-supervisor" }
 
@@ -36,9 +40,38 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
+
+[package]
+name = "uwsgi-shutdown-manager"
+description = "Closed-loop Kubernetes graceful shutdown manager and PID-1 supervisor for uWSGI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "uwsgi-shutdown-manager"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+humantime = { workspace = true }
+nix = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uwsgi-drain = { workspace = true }
+uwsgi-stats-client = { workspace = true }
+uwsgi-supervisor = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
 
 [profile.release]
 opt-level = "z"

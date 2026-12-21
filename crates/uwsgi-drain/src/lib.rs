@@ -1,17 +1,16 @@
 // Copyright (c) 2026 VEXXHOST, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Closed-loop traffic-aware drain engine for uWSGI instances.
+//! Closed-loop traffic-aware async drain engine for uWSGI instances.
 //!
-//! Instead of relying on a blind fixed `sleep`, this crate polls a [`StatsSource`]
-//! until no new requests arrive, no workers are busy, and the listen queue is empty
-//! for a continuous `quiet_period`, bounded by `max_drain`.
+//! Polls a [`StatsSource`] via Tokio's timer until zero new requests arrive,
+//! zero workers are busy, and zero connections are queued for `quiet_period`,
+//! bounded by `max_drain`.
 
 mod config;
 mod engine;
 
-pub use config::{ConfigError, DrainConfig};
-pub use engine::{
-    drain, drain_with, Clock, DrainError, DrainOutcome, DrainReason, DrainState, StatsSource,
-    SystemClock,
+pub use config::{
+    ConfigError, DrainConfig, DEFAULT_MAX_DRAIN, DEFAULT_POLL_INTERVAL, DEFAULT_QUIET_PERIOD,
 };
+pub use engine::{drain, Error, Outcome, Reason, State, StatsSource};

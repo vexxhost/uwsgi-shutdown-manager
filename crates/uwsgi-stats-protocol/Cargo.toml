@@ -1,6 +1,6 @@
 [package]
-name = "uwsgi-stats"
-description = "Client and strongly-typed parser for the uWSGI JSON stats server over TCP, HTTP, and Unix sockets"
+name = "uwsgi-stats-protocol"
+description = "Strongly-typed uWSGI JSON stats protocol schema and parser"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,6 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 
 [lints]
 workspace = true

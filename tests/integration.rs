@@ -1,17 +1,18 @@
 // Copyright (c) 2026 VEXXHOST, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener as AsyncTcpListener;
+use tokio::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_uwsgi-shutdown-manager");
 
@@ -46,6 +47,7 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
             with lock:
                 state["requests"] += 1
             self.send_response(200)
+            self.send_header("Content-Length", "2")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b"ok")
@@ -75,6 +77,7 @@ class StatsHandler(http.server.BaseHTTPRequestHandler):
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
@@ -91,7 +94,6 @@ def on_sigterm(signum, frame):
         f.flush()
     if count > 1:
         os._exit(99)
-    # Immediately close API listening socket just like uWSGI's uwsgi_shutdown_all_sockets().
     stop_event.set()
     threading.Thread(target=api_srv.shutdown, daemon=True).start()
     threading.Thread(target=stats_srv.shutdown, daemon=True).start()
@@ -128,7 +130,7 @@ fn temp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("uwsgi-sm-itest-{}-{tag}-{n}", std::process::id()))
 }
 
-fn wait_for_file(path: &Path, timeout: Duration) {
+async fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
         assert!(
@@ -136,35 +138,17 @@ fn wait_for_file(path: &Path, timeout: Duration) {
             "timed out waiting for {}",
             path.display()
         );
-        thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
-fn http_get_ok(port: u16) -> Result<(), String> {
-    let mut stream = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().unwrap(),
-        Duration::from_secs(2),
-    )
-    .map_err(|e| format!("connect: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("timeout: {e}"))?;
-    stream
-        .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .map_err(|e| format!("write: {e}"))?;
-    let mut resp = String::new();
-    stream
-        .read_to_string(&mut resp)
-        .map_err(|e| format!("read: {e}"))?;
-    if resp.starts_with("HTTP/1.0 200") || resp.starts_with("HTTP/1.1 200") {
-        Ok(())
-    } else {
-        Err(format!("unexpected response: {resp:?}"))
-    }
+fn child_pid(child: &tokio::process::Child) -> Pid {
+    let pid = i32::try_from(child.id().expect("child has pid")).expect("pid fits i32");
+    Pid::from_raw(pid)
 }
 
-#[test]
-fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
+#[tokio::test]
+async fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
     let api_port = free_port();
     let stats_port = free_port();
     let sig_file = temp_path("sig");
@@ -175,7 +159,7 @@ fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
         .args([
             "run",
             "--stats",
-            &format!("127.0.0.1:{stats_port}"),
+            &format!("http://127.0.0.1:{stats_port}"),
             "--quiet",
             "600ms",
             "--max-drain",
@@ -194,14 +178,12 @@ fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
             ready_file.to_str().unwrap(),
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
 
-    wait_for_file(&ready_file, Duration::from_secs(5));
+    wait_for_file(&ready_file, Duration::from_secs(5)).await;
 
-    // Drive continuous traffic, send SIGTERM mid-flight, keep sending tail requests for 800ms
-    // (simulating EndpointSlice/ingress propagation lag), then stop traffic.
     let stop_traffic = Arc::new(AtomicBool::new(false));
     let ok_count = Arc::new(AtomicU64::new(0));
     let err_count = Arc::new(AtomicU64::new(0));
@@ -209,31 +191,37 @@ fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
     let stop_clone = Arc::clone(&stop_traffic);
     let ok_clone = Arc::clone(&ok_count);
     let err_clone = Arc::clone(&err_count);
-    let client = thread::spawn(move || {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{api_port}/");
+
+    let client = tokio::spawn(async move {
         while !stop_clone.load(Ordering::Relaxed) {
-            match http_get_ok(api_port) {
-                Ok(()) => {
+            match http.get(&api_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
                     ok_clone.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(_) => {
+                _ => {
                     err_clone.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            thread::sleep(Duration::from_millis(30));
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });
 
-    thread::sleep(Duration::from_millis(250));
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let term_sent = Instant::now();
-    #[allow(clippy::cast_possible_wrap)]
-    signal::kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    signal::kill(child_pid(&child), Signal::SIGTERM).unwrap();
 
-    // Keep sending tail requests for 800ms AFTER SIGTERM (would fail immediately without drain).
-    thread::sleep(Duration::from_millis(800));
+    // Keep sending tail requests for 800ms AFTER SIGTERM (simulating EndpointSlice lag).
+    tokio::time::sleep(Duration::from_millis(800)).await;
     stop_traffic.store(true, Ordering::Relaxed);
-    client.join().unwrap();
+    client.await.unwrap();
 
-    let status = child.wait().unwrap();
+    let status = child.wait().await.unwrap();
     let total_elapsed = term_sent.elapsed();
 
     assert!(status.success(), "expected exit 0, got {status}");
@@ -267,8 +255,8 @@ fn run_mode_drains_tail_traffic_with_zero_dropped_requests() {
     let _ = std::fs::remove_file(&disable_file);
 }
 
-#[test]
-fn run_mode_absorbs_duplicate_sigterm_during_drain() {
+#[tokio::test]
+async fn run_mode_absorbs_duplicate_sigterm_during_drain() {
     let api_port = free_port();
     let stats_port = free_port();
     let sig_file = temp_path("dup-sig");
@@ -278,7 +266,7 @@ fn run_mode_absorbs_duplicate_sigterm_during_drain() {
         .args([
             "run",
             "--stats",
-            &format!("127.0.0.1:{stats_port}"),
+            &format!("http://127.0.0.1:{stats_port}"),
             "--quiet",
             "500ms",
             "--max-drain",
@@ -299,17 +287,22 @@ fn run_mode_absorbs_duplicate_sigterm_during_drain() {
         .spawn()
         .unwrap();
 
-    wait_for_file(&ready_file, Duration::from_secs(5));
+    wait_for_file(&ready_file, Duration::from_secs(5)).await;
 
-    #[allow(clippy::cast_possible_wrap)]
-    let pid = Pid::from_raw(child.id() as i32);
+    let pid = child_pid(&child);
     signal::kill(pid, Signal::SIGTERM).unwrap();
-    thread::sleep(Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     signal::kill(pid, Signal::SIGTERM).unwrap();
-    // API must STILL be serving during drain even after duplicate SIGTERM!
-    assert!(http_get_ok(api_port).is_ok());
 
-    let status = child.wait().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = http
+        .get(format!("http://127.0.0.1:{api_port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let status = child.wait().await.unwrap();
     assert!(status.success(), "expected exit 0, got {status}");
     let sigs = std::fs::read_to_string(&sig_file).unwrap();
     assert_eq!(sigs.lines().collect::<Vec<_>>(), vec!["SIGTERM:1"]);
@@ -318,8 +311,8 @@ fn run_mode_absorbs_duplicate_sigterm_during_drain() {
     let _ = std::fs::remove_file(&ready_file);
 }
 
-#[test]
-fn run_mode_enforces_max_drain_cap_under_continuous_traffic() {
+#[tokio::test]
+async fn run_mode_enforces_max_drain_cap_under_continuous_traffic() {
     let api_port = free_port();
     let stats_port = free_port();
     let sig_file = temp_path("cap-sig");
@@ -329,7 +322,7 @@ fn run_mode_enforces_max_drain_cap_under_continuous_traffic() {
         .args([
             "run",
             "--stats",
-            &format!("127.0.0.1:{stats_port}"),
+            &format!("http://127.0.0.1:{stats_port}"),
             "--quiet",
             "500ms",
             "--max-drain",
@@ -350,26 +343,32 @@ fn run_mode_enforces_max_drain_cap_under_continuous_traffic() {
         .spawn()
         .unwrap();
 
-    wait_for_file(&ready_file, Duration::from_secs(5));
+    wait_for_file(&ready_file, Duration::from_secs(5)).await;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
-    let client = thread::spawn(move || {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{api_port}/");
+
+    let client = tokio::spawn(async move {
         while !stop_clone.load(Ordering::Relaxed) {
-            let _ = http_get_ok(api_port);
-            thread::sleep(Duration::from_millis(20));
+            let _ = http.get(&api_url).send().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
 
-    thread::sleep(Duration::from_millis(100));
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
-    #[allow(clippy::cast_possible_wrap)]
-    signal::kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    signal::kill(child_pid(&child), Signal::SIGTERM).unwrap();
 
-    let status = child.wait().unwrap();
+    let status = child.wait().await.unwrap();
     let elapsed = started.elapsed();
     stop.store(true, Ordering::Relaxed);
-    client.join().unwrap();
+    client.await.unwrap();
 
     assert!(status.success(), "expected exit 0, got {status}");
     assert!(
@@ -381,54 +380,50 @@ fn run_mode_enforces_max_drain_cap_under_continuous_traffic() {
     let _ = std::fs::remove_file(&ready_file);
 }
 
-#[test]
-fn run_mode_propagates_child_crash_exit_code() {
+#[tokio::test]
+async fn run_mode_propagates_child_crash_exit_code() {
     let status = Command::new(BIN)
         .args(["run", "--", "sh", "-c", "exit 17"])
         .status()
+        .await
         .unwrap();
     assert_eq!(status.code(), Some(17));
 }
 
-#[test]
-fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+#[tokio::test]
+async fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
+    let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let disable_file = temp_path("drain-disable");
 
-    let stop_srv = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_srv);
     let req_counter = Arc::new(AtomicU64::new(10));
     let req_clone = Arc::clone(&req_counter);
 
-    let server = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        while !stop_clone.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut conn, _)) => {
-                    let mut buf = [0u8; 256];
-                    let _ = conn.read(&mut buf);
-                    let r = req_clone.load(Ordering::Relaxed);
-                    let body = format!(
-                        r#"{{"listen_queue":0,"workers":[{{"id":1,"status":"idle","requests":{r}}}]}}"#
-                    );
-                    let resp =
-                        format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
-                    let _ = conn.write_all(resp.as_bytes());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                break;
+            };
+            let r = req_clone.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf).await;
+                let body = format!(
+                    r#"{{"listen_queue":0,"workers":[{{"id":1,"status":"idle","requests":{r}}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            });
         }
     });
 
-    // Simulate requests arriving for 400ms, then traffic stopping.
     let req_bump = Arc::clone(&req_counter);
-    let traffic = thread::spawn(move || {
+    let traffic = tokio::spawn(async move {
         for _ in 0..4 {
-            thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
             req_bump.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -438,7 +433,7 @@ fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
         .args([
             "drain",
             "--stats",
-            &addr.to_string(),
+            &format!("http://{addr}"),
             "--quiet",
             "500ms",
             "--max-drain",
@@ -449,12 +444,12 @@ fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
             disable_file.to_str().unwrap(),
         ])
         .status()
+        .await
         .unwrap();
     let elapsed = started.elapsed();
 
-    traffic.join().unwrap();
-    stop_srv.store(true, Ordering::Relaxed);
-    server.join().unwrap();
+    traffic.await.unwrap();
+    server.abort();
 
     assert!(status.success());
     assert!(disable_file.exists());

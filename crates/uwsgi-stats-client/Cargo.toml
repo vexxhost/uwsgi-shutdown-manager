@@ -1,0 +1,23 @@
+[package]
+name = "uwsgi-stats-client"
+description = "Async client for querying the uWSGI JSON stats server over HTTP, raw TCP, and Unix sockets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+uwsgi-stats-protocol = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

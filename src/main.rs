@@ -11,8 +11,8 @@ use nix::sys::signal::Signal;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use uwsgi_drain::{drain, DrainConfig};
-use uwsgi_stats::{StatsClient, StatsEndpoint};
-use uwsgi_supervisor::{run_supervised, SupervisorConfig};
+use uwsgi_stats_client::{Client, Endpoint};
+use uwsgi_supervisor::{run, Config as SupervisorConfig};
 
 /// Closed-loop Kubernetes graceful shutdown manager for uWSGI.
 #[derive(Debug, Parser)]
@@ -44,7 +44,7 @@ enum Commands {
         child_command: Vec<OsString>,
     },
 
-    /// Drain an already-running uWSGI instance (for Kubernetes preStop hooks).
+    /// Drain an already-running uWSGI instance (for Kubernetes `preStop` hooks).
     Drain {
         #[command(flatten)]
         common: DrainArgs,
@@ -53,9 +53,13 @@ enum Commands {
 
 #[derive(Debug, Args)]
 struct DrainArgs {
-    /// uWSGI stats endpoint (e.g. `127.0.0.1:1717`, `http://127.0.0.1:1717`, `unix:///run/uwsgi/stats.sock`).
-    #[arg(long, env = "UWSGI_SHUTDOWN_STATS", default_value = "127.0.0.1:1717")]
-    stats: StatsEndpoint,
+    /// uWSGI stats endpoint (e.g. `http://127.0.0.1:1717`, `tcp://127.0.0.1:1717`, `unix:///run/uwsgi/stats.sock`).
+    #[arg(
+        long,
+        env = "UWSGI_SHUTDOWN_STATS",
+        default_value = "http://127.0.0.1:1717"
+    )]
+    stats: Endpoint,
 
     /// Continuous idle window (zero new requests, zero busy workers, zero queued connections)
     /// required before shutdown proceeds.
@@ -85,7 +89,7 @@ struct DrainArgs {
     )]
     poll_interval: Duration,
 
-    /// Per-poll connect/read timeout for the uWSGI stats socket.
+    /// Per-poll connect/read timeout for the uWSGI stats endpoint.
     #[arg(
         long,
         env = "UWSGI_SHUTDOWN_STATS_TIMEOUT",
@@ -119,7 +123,8 @@ fn init_logging(level: &str) {
         .try_init();
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(&cli.log_level);
 
@@ -135,7 +140,7 @@ fn main() -> ExitCode {
                 drain: common.to_drain_config(),
                 shutdown_signal: Signal::SIGTERM,
             };
-            match run_supervised(&cfg) {
+            match run(&cfg).await {
                 Ok(outcome) => exit_code_from_i32(outcome.exit_code),
                 Err(err) => {
                     error!(error = %err, "uwsgi-shutdown-manager failed");
@@ -144,8 +149,14 @@ fn main() -> ExitCode {
             }
         }
         Commands::Drain { common } => {
-            let mut client = StatsClient::new(common.stats.clone(), common.stats_timeout);
-            match drain(&mut client, &common.to_drain_config()) {
+            let mut client = match Client::new(common.stats.clone(), common.stats_timeout) {
+                Ok(client) => client,
+                Err(err) => {
+                    error!(error = %err, "failed to initialize stats client");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match drain(&mut client, &common.to_drain_config()).await {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
                     error!(error = %err, "uwsgi-shutdown-manager drain failed");
@@ -157,7 +168,5 @@ fn main() -> ExitCode {
 }
 
 fn exit_code_from_i32(code: i32) -> ExitCode {
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    let byte = if code < 0 { 1u8 } else { (code & 0xff) as u8 };
-    ExitCode::from(byte)
+    u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
 }

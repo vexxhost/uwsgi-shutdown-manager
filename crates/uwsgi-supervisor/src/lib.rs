@@ -1,10 +1,12 @@
 // Copyright (c) 2026 VEXXHOST, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unix process supervisor that intercepts `SIGTERM`/`SIGINT`, runs closed-loop
-//! draining via [`uwsgi_drain`], and then forwards a single clean shutdown signal
-//! to the supervised uWSGI process.
+//! Async Unix process supervisor built on `tokio::process` and `tokio::signal::unix`.
+//!
+//! Intercepts `SIGTERM`/`SIGINT`/`SIGQUIT`, runs closed-loop draining via [`uwsgi_drain`]
+//! while absorbing duplicate termination signals, and forwards one clean shutdown signal
+//! to the supervised uWSGI child process.
 
 mod supervisor;
 
-pub use supervisor::{run_supervised, ExitOutcome, SupervisorConfig, SupervisorError};
+pub use supervisor::{run, Config, Error, ExitOutcome};

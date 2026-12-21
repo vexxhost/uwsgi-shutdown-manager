@@ -8,7 +8,7 @@ When Kubernetes terminates a Pod (during HPA scale-down, rolling updates, or nod
 
 uWSGI's `gracefully_kill_them_all` immediately closes the shared listening socket (`uwsgi_shutdown_all_sockets()`) via the first idle worker as soon as `SIGTERM` arrives, dropping any queued or newly routed connections (`HTTP 502` on non-idempotent `POST`s and `ConnectionResetError` on internal ClusterIP traffic).
 
-`uwsgi-shutdown-manager` solves this **without a blind fixed `sleep`** by polling uWSGI's built-in JSON stats server (`127.0.0.1:1717`, TCP/HTTP/Unix) until:
+`uwsgi-shutdown-manager` solves this **without a blind fixed `sleep`** by polling uWSGI's built-in JSON stats server (`http://127.0.0.1:1717`, `tcp://...`, or `unix://...`) until:
 
 - `delta(requests) == 0`
 - `busy_workers == 0` (including threaded `cores[].in_request == 0`)
@@ -16,14 +16,14 @@ uWSGI's `gracefully_kill_them_all` immediately closes the shared listening socke
 
 for a continuous quiet window (default `3s`), bounded by a hard `max-drain` cap (default `20s`), and only then delivers **one** clean `SIGTERM` to uWSGI.
 
-## Workspace Crates
+## Workspace Layout
 
-The repository is structured into focused, minimal crates built primarily on the Rust standard library (`#![forbid(unsafe_code)]`, zero async runtime):
+The main `uwsgi-shutdown-manager` CLI lives at the repository root (`src/`, `tests/`), backed by focused library crates under `crates/` (`#![forbid(unsafe_code)]`, strict `clippy::pedantic` with zero `allow` overrides):
 
-- **`crates/uwsgi-stats`** — Synchronous TCP / `stats-http` / Unix-socket client and strongly-typed JSON schema (`std::net`, `std::os::unix::net`, `serde`, `serde_json`).
-- **`crates/uwsgi-drain`** — Pure, deterministic closed-loop drain state machine and driver (`StatsSource` and `Clock` traits for deterministic unit testing).
-- **`crates/uwsgi-supervisor`** — Unix PID-1 process supervisor (`signal-hook`, `nix`, `std::process`): intercepts `SIGTERM`/`SIGINT`, absorbs duplicate `SIGTERM`s during drain (preventing uWSGI brutal kill), reaps orphaned grandchildren, and forwards one clean `SIGTERM`.
-- **`crates/uwsgi-shutdown-manager`** — Thin CLI binary exposing `run` (PID-1 wrapper) and `drain` (`preStop` hook) modes.
+- **`crates/uwsgi-stats-protocol`** — Pure strongly-typed uWSGI JSON stats schema and parser (`serde` + `serde_json` only, zero networking dependencies).
+- **`crates/uwsgi-stats-client`** — Async client over HTTP (`reqwest`), raw TCP (`tokio::net::TcpStream`), and Unix sockets (`tokio::net::UnixStream`).
+- **`crates/uwsgi-drain`** — Deterministic closed-loop async drain state machine and driver (`tokio::time`).
+- **`crates/uwsgi-supervisor`** — Async Unix PID-1 process supervisor (`tokio::process` + `tokio::signal::unix`): intercepts `SIGTERM`/`SIGINT`/`SIGQUIT`, absorbs duplicate termination signals during drain, reaps orphaned grandchildren, and delivers one clean `SIGTERM`.
 
 ## Usage
 
@@ -37,7 +37,7 @@ spec:
       command:
         - uwsgi-shutdown-manager
         - run
-        - --stats=127.0.0.1:1717
+        - --stats=http://127.0.0.1:1717
         - --quiet=3s
         - --max-drain=20s
         - --
@@ -60,7 +60,7 @@ spec:
             command:
               - uwsgi-shutdown-manager
               - drain
-              - --stats=127.0.0.1:1717
+              - --stats=http://127.0.0.1:1717
               - --quiet=3s
               - --max-drain=20s
 ```
@@ -69,7 +69,7 @@ spec:
 
 All flags can also be configured via environment variables:
 
-- `UWSGI_SHUTDOWN_STATS` (default: `127.0.0.1:1717`, also supports `http://...` and `unix:///path/to.sock`)
+- `UWSGI_SHUTDOWN_STATS` (default: `http://127.0.0.1:1717`; also supports `tcp://host:port` and `unix:///path/to.sock`)
 - `UWSGI_SHUTDOWN_QUIET` (default: `3s`)
 - `UWSGI_SHUTDOWN_MAX_DRAIN` (default: `20s`)
 - `UWSGI_SHUTDOWN_POLL_INTERVAL` (default: `250ms`)
