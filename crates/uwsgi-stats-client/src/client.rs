@@ -1,19 +1,16 @@
 // Copyright (c) 2026 VEXXHOST, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::Path;
+use std::future::Future;
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::time::timeout;
 use uwsgi_stats_protocol::Snapshot;
 
 use crate::Endpoint;
-
-/// Maximum response payload read from raw TCP/Unix stats sockets (8 MiB safety cap).
-const MAX_RAW_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Errors returned while querying a uWSGI stats endpoint.
 #[derive(Debug, Error)]
@@ -25,11 +22,6 @@ pub enum Error {
         endpoint: Endpoint,
         #[source]
         source: reqwest::Error,
-    },
-    #[error("HTTP stats endpoint {endpoint} returned status {status}")]
-    HttpStatus {
-        endpoint: Endpoint,
-        status: reqwest::StatusCode,
     },
     #[error("timed out after {timeout:?} querying {endpoint}")]
     Timeout {
@@ -88,48 +80,40 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] on connection, timeout, non-2xx HTTP status, I/O, or JSON decode failure.
+    /// Returns an [`Error`] on connection, timeout, HTTP status, I/O, or JSON decode failure.
     pub async fn fetch(&self) -> Result<Snapshot, Error> {
         match &self.endpoint {
-            Endpoint::Http(url) => self.fetch_http(url).await,
-            Endpoint::Tcp(addr) => self.fetch_tcp(addr).await,
-            Endpoint::Unix(path) => self.fetch_unix(path).await,
+            Endpoint::Http(url) => self
+                .http
+                .get(url.clone())
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|source| Error::Http {
+                    endpoint: self.endpoint.clone(),
+                    source,
+                })?
+                .json::<Snapshot>()
+                .await
+                .map_err(|source| Error::Http {
+                    endpoint: self.endpoint.clone(),
+                    source,
+                }),
+            Endpoint::Tcp(addr) => self.fetch_raw(TcpStream::connect(addr)).await,
+            Endpoint::Unix(path) => self.fetch_raw(UnixStream::connect(path)).await,
         }
     }
 
-    async fn fetch_http(&self, url: &url::Url) -> Result<Snapshot, Error> {
-        let resp = self
-            .http
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|source| Error::Http {
-                endpoint: self.endpoint.clone(),
-                source,
-            })?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(Error::HttpStatus {
-                endpoint: self.endpoint.clone(),
-                status,
-            });
-        }
-
-        let body = resp.bytes().await.map_err(|source| Error::Http {
-            endpoint: self.endpoint.clone(),
-            source,
-        })?;
-        Snapshot::from_json_slice(&body).map_err(|source| Error::Decode {
-            endpoint: self.endpoint.clone(),
-            source,
-        })
-    }
-
-    async fn fetch_tcp(&self, addr: &str) -> Result<Snapshot, Error> {
+    async fn fetch_raw<R, F>(&self, connect: F) -> Result<Snapshot, Error>
+    where
+        R: AsyncRead + Unpin,
+        F: Future<Output = std::io::Result<R>>,
+    {
         let bytes = timeout(self.timeout, async {
-            let stream = TcpStream::connect(addr).await?;
-            read_all_limited(stream).await
+            let mut stream = connect.await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            Ok(buf)
         })
         .await
         .map_err(|_| Error::Timeout {
@@ -146,36 +130,6 @@ impl Client {
             source,
         })
     }
-
-    async fn fetch_unix(&self, path: &Path) -> Result<Snapshot, Error> {
-        let bytes = timeout(self.timeout, async {
-            let stream = UnixStream::connect(path).await?;
-            read_all_limited(stream).await
-        })
-        .await
-        .map_err(|_| Error::Timeout {
-            endpoint: self.endpoint.clone(),
-            timeout: self.timeout,
-        })?
-        .map_err(|source| Error::Io {
-            endpoint: self.endpoint.clone(),
-            source,
-        })?;
-
-        Snapshot::from_json_slice(&bytes).map_err(|source| Error::Decode {
-            endpoint: self.endpoint.clone(),
-            source,
-        })
-    }
-}
-
-async fn read_all_limited<R: AsyncReadExt + Unpin>(reader: R) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(4096);
-    reader
-        .take(MAX_RAW_RESPONSE_BYTES)
-        .read_to_end(&mut buf)
-        .await?;
-    Ok(buf)
 }
 
 #[cfg(test)]
@@ -281,7 +235,7 @@ mod tests {
 
         assert!(matches!(
             err,
-            Error::HttpStatus { status, .. } if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            Error::Http { source, .. } if source.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
         ));
     }
 

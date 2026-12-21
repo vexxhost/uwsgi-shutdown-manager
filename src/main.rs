@@ -7,7 +7,6 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use nix::sys::signal::Signal;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use uwsgi_drain::{drain, DrainConfig};
@@ -133,13 +132,12 @@ async fn main() -> ExitCode {
             common,
             child_command,
         } => {
-            let cfg = SupervisorConfig {
-                command: child_command,
-                stats_endpoint: common.stats.clone(),
-                stats_timeout: common.stats_timeout,
-                drain: common.to_drain_config(),
-                shutdown_signal: Signal::SIGTERM,
-            };
+            let cfg = SupervisorConfig::new(
+                child_command,
+                common.stats.clone(),
+                common.stats_timeout,
+                common.to_drain_config(),
+            );
             match run(&cfg).await {
                 Ok(outcome) => exit_code_from_i32(outcome.exit_code),
                 Err(err) => {

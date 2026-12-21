@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::fs::OpenOptions;
-use tokio::time::{self, Instant};
+use tokio::time::{self, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use uwsgi_stats_client::{Client, Error as ClientError};
 use uwsgi_stats_protocol::Snapshot;
@@ -120,7 +120,6 @@ pub async fn drain<S: StatsSource>(source: &mut S, config: &DrainConfig) -> Resu
     }
 
     let started = Instant::now();
-    let deadline = started + config.max_drain;
     let mut state = State::new(config.quiet_period);
     let mut polls = 0u64;
     let mut poll_errors = 0u64;
@@ -133,79 +132,75 @@ pub async fn drain<S: StatsSource>(source: &mut S, config: &DrainConfig) -> Resu
         "starting uWSGI stats drain"
     );
 
-    loop {
-        let now = Instant::now();
-        polls += 1;
+    let drained = time::timeout(config.max_drain, async {
+        let mut ticker = time::interval(config.poll_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        match source.fetch().await {
-            Ok(snapshot) => {
-                let busy = snapshot.busy_workers();
-                let queue = snapshot.pending_queue();
-                let requests = snapshot.total_requests();
-                let done = state.observe(now, &snapshot);
-                debug!(
-                    polls,
-                    requests,
-                    busy,
-                    queue,
-                    quiet_ms = state.quiet_elapsed(now).as_millis(),
-                    "polled uWSGI stats"
-                );
-                last_snapshot = Some(snapshot);
+        loop {
+            ticker.tick().await;
+            let now = Instant::now();
+            polls += 1;
 
-                if done {
-                    let elapsed = now.saturating_duration_since(started);
-                    info!(
-                        elapsed_ms = elapsed.as_millis(),
-                        polls, poll_errors, "uWSGI traffic drained cleanly"
+            match source.fetch().await {
+                Ok(snapshot) => {
+                    let done = state.observe(now, &snapshot);
+                    debug!(
+                        polls,
+                        requests = snapshot.total_requests(),
+                        busy = snapshot.busy_workers(),
+                        queue = snapshot.pending_queue(),
+                        quiet_ms = state.quiet_elapsed(now).as_millis(),
+                        "polled uWSGI stats"
                     );
-                    return Ok(Outcome {
-                        reason: Reason::Drained,
-                        elapsed,
+                    last_snapshot = Some(snapshot);
+                    if done {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    poll_errors += 1;
+                    state.record_poll_error();
+                    warn!(
                         polls,
                         poll_errors,
-                        last_snapshot,
-                    });
+                        error = %err,
+                        "uWSGI stats poll failed; will retry until max_drain"
+                    );
                 }
             }
-            Err(err) => {
-                poll_errors += 1;
-                state.record_poll_error();
-                warn!(
-                    polls,
-                    poll_errors,
-                    error = %err,
-                    "uWSGI stats poll failed; will retry until max_drain"
-                );
-            }
         }
+    })
+    .await
+    .is_ok();
 
-        let after_poll = Instant::now();
-        if after_poll >= deadline {
-            let elapsed = after_poll.saturating_duration_since(started);
-            warn!(
-                elapsed_ms = elapsed.as_millis(),
-                polls, poll_errors, "max drain timeout reached; proceeding with graceful shutdown"
-            );
-            return Ok(Outcome {
-                reason: Reason::MaxDrainReached,
-                elapsed,
-                polls,
-                poll_errors,
-                last_snapshot,
-            });
-        }
+    let elapsed = started.elapsed();
+    let reason = if drained {
+        info!(
+            elapsed_ms = elapsed.as_millis(),
+            polls, poll_errors, "uWSGI traffic drained cleanly"
+        );
+        Reason::Drained
+    } else {
+        warn!(
+            elapsed_ms = elapsed.as_millis(),
+            polls, poll_errors, "max drain timeout reached; proceeding with graceful shutdown"
+        );
+        Reason::MaxDrainReached
+    };
 
-        let remaining = deadline.saturating_duration_since(after_poll);
-        time::sleep(config.poll_interval.min(remaining)).await;
-    }
+    Ok(Outcome {
+        reason,
+        elapsed,
+        polls,
+        poll_errors,
+        last_snapshot,
+    })
 }
 
 async fn touch_readiness_disable_file(path: &Path) {
     match OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(false)
+        .append(true)
         .open(path)
         .await
     {

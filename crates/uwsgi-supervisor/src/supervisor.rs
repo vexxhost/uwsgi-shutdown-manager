@@ -56,6 +56,25 @@ pub struct Config {
     pub shutdown_signal: Signal,
 }
 
+impl Config {
+    /// Create a supervisor configuration with the default `SIGTERM` shutdown signal.
+    #[must_use]
+    pub fn new(
+        command: Vec<OsString>,
+        stats_endpoint: Endpoint,
+        stats_timeout: Duration,
+        drain: DrainConfig,
+    ) -> Self {
+        Self {
+            command,
+            stats_endpoint,
+            stats_timeout,
+            drain,
+            shutdown_signal: Signal::SIGTERM,
+        }
+    }
+}
+
 /// Final exit result of [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitOutcome {
@@ -78,6 +97,11 @@ impl ExitOutcome {
     }
 }
 
+enum SignalEvent {
+    Forward(Signal),
+    Terminate(Signal),
+}
+
 struct SignalSet {
     term: UnixSignal,
     int: UnixSignal,
@@ -97,6 +121,17 @@ impl SignalSet {
             usr1: unix_signal(SignalKind::user_defined1()).map_err(Error::SignalSetup)?,
             usr2: unix_signal(SignalKind::user_defined2()).map_err(Error::SignalSetup)?,
         })
+    }
+
+    async fn next_event(&mut self) -> SignalEvent {
+        tokio::select! {
+            _ = self.term.recv() => SignalEvent::Terminate(Signal::SIGTERM),
+            _ = self.int.recv() => SignalEvent::Terminate(Signal::SIGINT),
+            _ = self.quit.recv() => SignalEvent::Terminate(Signal::SIGQUIT),
+            _ = self.hup.recv() => SignalEvent::Forward(Signal::SIGHUP),
+            _ = self.usr1.recv() => SignalEvent::Forward(Signal::SIGUSR1),
+            _ = self.usr2.recv() => SignalEvent::Forward(Signal::SIGUSR2),
+        }
     }
 }
 
@@ -133,19 +168,28 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
         "started supervised uWSGI process"
     );
 
-    let trigger = match wait_for_termination_or_exit(&mut child, child_pid, &mut signals).await? {
-        WaitResult::Exited(status) => {
-            if is_pid_1 {
-                reap_orphans();
+    let trigger = loop {
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.map_err(Error::Wait)?;
+                if is_pid_1 {
+                    reap_orphans();
+                }
+                let outcome = ExitOutcome::from_status(status, None);
+                info!(exit_code = outcome.exit_code, "supervised process exited before termination signal");
+                return Ok(outcome);
             }
-            let outcome = ExitOutcome::from_status(status, None);
-            info!(
-                exit_code = outcome.exit_code,
-                "supervised process exited before termination signal"
-            );
-            return Ok(outcome);
+            event = signals.next_event() => match event {
+                SignalEvent::Forward(sig) => {
+                    debug!(signal = %sig, pid = raw_pid, "forwarding signal to child");
+                    let _ = signal::kill(child_pid, sig);
+                }
+                SignalEvent::Terminate(sig) => {
+                    info!(signal = %sig, pid = raw_pid, "received termination signal; starting graceful drain");
+                    break sig;
+                }
+            }
         }
-        WaitResult::Terminated(sig) => sig,
     };
 
     drain_and_shutdown(
@@ -158,49 +202,6 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
         trigger,
     )
     .await
-}
-
-enum WaitResult {
-    Exited(ExitStatus),
-    Terminated(Signal),
-}
-
-async fn wait_for_termination_or_exit(
-    child: &mut Child,
-    child_pid: Pid,
-    signals: &mut SignalSet,
-) -> Result<WaitResult, Error> {
-    loop {
-        tokio::select! {
-            status = child.wait() => {
-                return Ok(WaitResult::Exited(status.map_err(Error::Wait)?));
-            }
-            _ = signals.hup.recv() => {
-                debug!(pid = child_pid.as_raw(), "forwarding SIGHUP to child");
-                let _ = signal::kill(child_pid, Signal::SIGHUP);
-            }
-            _ = signals.usr1.recv() => {
-                debug!(pid = child_pid.as_raw(), "forwarding SIGUSR1 to child");
-                let _ = signal::kill(child_pid, Signal::SIGUSR1);
-            }
-            _ = signals.usr2.recv() => {
-                debug!(pid = child_pid.as_raw(), "forwarding SIGUSR2 to child");
-                let _ = signal::kill(child_pid, Signal::SIGUSR2);
-            }
-            _ = signals.term.recv() => {
-                info!(signal = "SIGTERM", pid = child_pid.as_raw(), "received termination signal; starting graceful drain");
-                return Ok(WaitResult::Terminated(Signal::SIGTERM));
-            }
-            _ = signals.int.recv() => {
-                info!(signal = "SIGINT", pid = child_pid.as_raw(), "received termination signal; starting graceful drain");
-                return Ok(WaitResult::Terminated(Signal::SIGINT));
-            }
-            _ = signals.quit.recv() => {
-                info!(signal = "SIGQUIT", pid = child_pid.as_raw(), "received termination signal; starting graceful drain");
-                return Ok(WaitResult::Terminated(Signal::SIGQUIT));
-            }
-        }
-    }
 }
 
 async fn drain_and_shutdown(
@@ -227,23 +228,13 @@ async fn drain_and_shutdown(
                 info!(exit_code = outcome.exit_code, "supervised process exited during drain");
                 return Ok(outcome);
             }
-            _ = signals.term.recv() => {
-                debug!("ignoring duplicate SIGTERM during active drain");
-            }
-            _ = signals.int.recv() => {
-                debug!("ignoring duplicate SIGINT during active drain");
-            }
-            _ = signals.quit.recv() => {
-                debug!("ignoring duplicate SIGQUIT during active drain");
-            }
-            _ = signals.hup.recv() => {
-                let _ = signal::kill(child_pid, Signal::SIGHUP);
-            }
-            _ = signals.usr1.recv() => {
-                let _ = signal::kill(child_pid, Signal::SIGUSR1);
-            }
-            _ = signals.usr2.recv() => {
-                let _ = signal::kill(child_pid, Signal::SIGUSR2);
+            event = signals.next_event() => match event {
+                SignalEvent::Forward(sig) => {
+                    let _ = signal::kill(child_pid, sig);
+                }
+                SignalEvent::Terminate(sig) => {
+                    debug!(signal = %sig, "ignoring duplicate termination signal during active drain");
+                }
             }
         }
     };
@@ -294,29 +285,27 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_empty_command() {
-        let cfg = Config {
-            command: vec![],
-            stats_endpoint: "http://127.0.0.1:1717".parse().unwrap(),
-            stats_timeout: Duration::from_secs(1),
-            drain: DrainConfig::default(),
-            shutdown_signal: Signal::SIGTERM,
-        };
+        let cfg = Config::new(
+            vec![],
+            "http://127.0.0.1:1717".parse().unwrap(),
+            Duration::from_secs(1),
+            DrainConfig::default(),
+        );
         assert!(matches!(run(&cfg).await, Err(Error::EmptyCommand)));
     }
 
     #[tokio::test]
     async fn propagates_child_exit_code_without_drain() {
-        let cfg = Config {
-            command: vec![
+        let cfg = Config::new(
+            vec![
                 OsString::from("sh"),
                 OsString::from("-c"),
                 OsString::from("exit 42"),
             ],
-            stats_endpoint: "http://127.0.0.1:1717".parse().unwrap(),
-            stats_timeout: Duration::from_secs(1),
-            drain: DrainConfig::default(),
-            shutdown_signal: Signal::SIGTERM,
-        };
+            "http://127.0.0.1:1717".parse().unwrap(),
+            Duration::from_secs(1),
+            DrainConfig::default(),
+        );
         let out = run(&cfg).await.unwrap();
         assert_eq!(out.exit_code, 42);
         assert!(out.drain_outcome.is_none());

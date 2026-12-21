@@ -35,6 +35,7 @@ stop_event = threading.Event()
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    block_on_close = False
 
 class ApiHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -86,17 +87,12 @@ api_srv = ThreadedHTTPServer(("127.0.0.1", api_port), ApiHandler)
 stats_srv = ThreadedHTTPServer(("127.0.0.1", stats_port), StatsHandler)
 
 def on_sigterm(signum, frame):
-    with lock:
-        state["sigterms"] += 1
-        count = state["sigterms"]
+    state["sigterms"] += 1
+    count = state["sigterms"]
     with open(sig_file, "a") as f:
         f.write(f"SIGTERM:{count}\n")
         f.flush()
-    if count > 1:
-        os._exit(99)
-    stop_event.set()
-    threading.Thread(target=api_srv.shutdown, daemon=True).start()
-    threading.Thread(target=stats_srv.shutdown, daemon=True).start()
+    os._exit(99 if count > 1 else 0)
 
 signal.signal(signal.SIGTERM, on_sigterm)
 
@@ -108,12 +104,9 @@ t_stats.start()
 with open(ready_file, "w") as f:
     f.write("ready\n")
 
-stop_event.wait()
-t_api.join(timeout=5)
-t_stats.join(timeout=5)
-api_srv.server_close()
-stats_srv.server_close()
-sys.exit(0)
+while not stop_event.wait(0.05):
+    pass
+os._exit(0)
 "#;
 
 fn free_port() -> u16 {

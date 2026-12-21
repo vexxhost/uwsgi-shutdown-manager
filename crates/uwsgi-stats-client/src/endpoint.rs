@@ -48,71 +48,50 @@ impl FromStr for Endpoint {
         }
 
         if let Some(rest) = trimmed.strip_prefix("unix://") {
-            if rest.is_empty() {
-                return Err(ParseError::EmptyUnixPath);
-            }
-            return Ok(Self::Unix(PathBuf::from(rest)));
+            return if rest.is_empty() {
+                Err(ParseError::EmptyUnixPath)
+            } else {
+                Ok(Self::Unix(PathBuf::from(rest)))
+            };
         }
 
         if trimmed.starts_with('/') {
             return Ok(Self::Unix(PathBuf::from(trimmed)));
         }
 
-        if !trimmed.contains("://") {
-            // Treat bare `host:port` as `http://host:port` since `stats-http` is standard
-            // in containerized deployments; users with raw TCP stats pass `tcp://host:port`.
-            let candidate = format!("http://{trimmed}");
-            return parse_http_url(&candidate, trimmed);
-        }
-
-        let parsed = Url::parse(trimmed).map_err(|source| ParseError::InvalidUrl {
+        let explicit_scheme = trimmed.contains("://");
+        let candidate = if explicit_scheme {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        };
+        let parsed = Url::parse(&candidate).map_err(|source| ParseError::InvalidUrl {
             raw: trimmed.to_owned(),
             source,
         })?;
 
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| ParseError::MissingHostOrPort {
+                raw: trimmed.to_owned(),
+            })?;
+
         match parsed.scheme() {
-            "http" => {
-                if parsed.host_str().is_none() || parsed.port_or_known_default().is_none() {
-                    return Err(ParseError::MissingHostOrPort {
-                        raw: trimmed.to_owned(),
-                    });
-                }
-                Ok(Self::Http(parsed))
-            }
-            "tcp" => {
-                let host = parsed
-                    .host_str()
-                    .ok_or_else(|| ParseError::MissingHostOrPort {
-                        raw: trimmed.to_owned(),
-                    })?;
-                let port = parsed.port().ok_or_else(|| ParseError::MissingHostOrPort {
+            "http" if explicit_scheme || parsed.port().is_some() => Ok(Self::Http(parsed)),
+            "http" => Err(ParseError::MissingHostOrPort {
+                raw: trimmed.to_owned(),
+            }),
+            "tcp" => match parsed.port().filter(|&p| p != 0) {
+                Some(port) => Ok(Self::Tcp(format!("{host}:{port}"))),
+                None => Err(ParseError::MissingHostOrPort {
                     raw: trimmed.to_owned(),
-                })?;
-                if port == 0 {
-                    return Err(ParseError::MissingHostOrPort {
-                        raw: trimmed.to_owned(),
-                    });
-                }
-                Ok(Self::Tcp(format!("{host}:{port}")))
-            }
+                }),
+            },
             other => Err(ParseError::UnsupportedScheme {
                 scheme: other.to_owned(),
             }),
         }
     }
-}
-
-fn parse_http_url(candidate: &str, raw: &str) -> Result<Endpoint, ParseError> {
-    let parsed = Url::parse(candidate).map_err(|source| ParseError::InvalidUrl {
-        raw: raw.to_owned(),
-        source,
-    })?;
-    if parsed.host_str().is_none() || parsed.port().is_none() {
-        return Err(ParseError::MissingHostOrPort {
-            raw: raw.to_owned(),
-        });
-    }
-    Ok(Endpoint::Http(parsed))
 }
 
 impl fmt::Display for Endpoint {

@@ -58,7 +58,6 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 humantime = { workspace = true }
-nix = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -67,6 +66,7 @@ uwsgi-stats-client = { workspace = true }
 uwsgi-supervisor = { workspace = true }
 
 [dev-dependencies]
+nix = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
