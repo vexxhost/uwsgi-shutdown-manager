@@ -1,0 +1,6 @@
+# syntax=docker/dockerfile:1
+FROM scratch
+ARG TARGETOS
+ARG TARGETARCH
+COPY dist/${TARGETOS}/${TARGETARCH}/uwsgi-shutdown-manager /uwsgi-shutdown-manager
+ENTRYPOINT ["/uwsgi-shutdown-manager"]

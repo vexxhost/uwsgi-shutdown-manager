@@ -27,6 +27,23 @@ The main `uwsgi-shutdown-manager` CLI lives at the repository root (`src/`, `tes
 
 ## Usage
 
+### Installing
+
+**From the multi-arch `FROM scratch` OCI image (`linux/amd64` + `linux/arm64`) inside a `Dockerfile`:**
+
+```dockerfile
+COPY --from=ghcr.io/vexxhost/uwsgi-shutdown-manager:v0.1.0 \
+  /uwsgi-shutdown-manager /usr/local/bin/uwsgi-shutdown-manager
+```
+
+**Or download a static musl binary directly from GitHub Releases (`amd64` / `arm64`):**
+
+```bash
+curl -fsSL https://github.com/vexxhost/uwsgi-shutdown-manager/releases/download/v0.1.0/uwsgi-shutdown-manager-linux-amd64 \
+  -o /usr/local/bin/uwsgi-shutdown-manager
+chmod +x /usr/local/bin/uwsgi-shutdown-manager
+```
+
 ### Mode 1: PID-1 Supervisor (`run`) — No `preStop` Hook Needed
 
 ```yaml
